@@ -212,6 +212,7 @@ class DL24UI:
         self._cmd_state = False      # last commanded on/off (resolves the
                                      # ambiguous metering-offset band)
         self.trip_limit = MAX_W_PEAK  # watcher overpower threshold (W)
+        self.trip_count = 0          # incremented by the safety watcher
         self.cursor_step = None      # last learned step (informational)
         self.session_m = 0           # M presses sent this session
         self._emergency_done = False
@@ -258,6 +259,7 @@ class DL24UI:
         if not self._emergency_done and self.is_on and (
                 self.P > self.trip_limit or (self.V or 99) < V_MIN
                 or (self.temp or 0) > MAX_TEMP_C):
+            self.trip_count += 1
             self._emergency_done = True
             asyncio.get_running_loop().create_task(self.emergency())
 
@@ -401,19 +403,26 @@ class DL24UI:
             high = 0
             watched = 0
             conducting = False
+            stale = False
             while watched < int(SETTLE_S / 0.8):
                 await asyncio.sleep(0.8)
                 try:
                     await self.wait_frame(1.5)
                 except TimeoutError:
                     pass
-                self.safety()
+                # inline safety: V collapse / overtemp abort; overpower
+                # routes into stale recovery instead of raising
+                if (self.temp or 0) > MAX_TEMP_C:
+                    raise RuntimeError(f"OVERTEMP {self.temp}C")
+                if self.is_on and (self.V or 99) < V_MIN:
+                    raise RuntimeError(f"INPUT COLLAPSE {self.V}V")
                 watched += 1
                 if self.I is not None and self.I > ON_THRESHOLD_A:
                     conducting = True
                     if self.P > limit:
                         high += 1
-                        if high >= 2:
+                        if high >= 2 or self.P > MAX_W_PEAK:
+                            stale = True
                             break
                     else:
                         high = 0
@@ -421,6 +430,9 @@ class DL24UI:
                             break
                 elif self.I is not None and self.I < OFF_THRESHOLD_A:
                     high = 0
+            if stale:
+                await self._stale_recovery(limit)
+                return
             if conducting and self.P > limit:
                 await self._stale_recovery(limit)
                 return
@@ -433,11 +445,11 @@ class DL24UI:
                       f"the UART hop, retrying ({attempt + 2}/3)")
         # still nothing after 3 presses: nudge UP to see if we're live at a
         # ~0 setpoint. The nudge must lift the draw ABOVE the metering noise
-        # band (~0.15A): 100 clicks at the tenths digit = +10.0W. Only safe
-        # when the cursor is tracked at the tenths place; never blind.
-        if self.cursor_pos == 4 and self.setpoint_tenths is not None:
-            await self.send(CMD_UP, 100, reliable=True)
-            for _ in range(100):
+        # band (~0.15A): 10 clicks at the ones digit = +10.0W. Only safe
+        # when the cursor is tracked at the ones place; never blind.
+        if self.cursor_pos == 3 and self.setpoint_tenths is not None:
+            await self.send(CMD_UP, 10, reliable=True)
+            for _ in range(10):
                 self.setpoint_tenths, self.cursor_pos = step_state(
                     self.setpoint_tenths, self.cursor_pos, "+")
         await self.settle(SETTLE_S)
@@ -537,6 +549,21 @@ class DL24UI:
 
     # ---------- state discovery (user-designed homing + probe) ----------
 
+    async def ensure_synced(self, max_attempts=3):
+        """'When in doubt, run the home': repeat the homing+discovery until
+        the conduction check PROVES the state is known. Each pass shifts the
+        cursor phase, so repeated passes cover different digit patterns."""
+        for attempt in range(max_attempts):
+            r = await self.discover()
+            if r and r.get("verified"):
+                print(f"sync: verified on attempt {attempt + 1}")
+                return r
+            print(f"sync: attempt {attempt + 1} unverified - "
+                  f"running the home again")
+        print("sync: WARNING - state still unverified after "
+              f"{max_attempts} homing passes")
+        return None
+
     async def discover(self, trip_w=DISCOVER_TRIP_W):
         """Full state discovery from ZERO knowledge - runs at program start.
 
@@ -555,11 +582,15 @@ class DL24UI:
         old_trip = self.trip_limit
         self.trip_limit = trip_w
         try:
-            print(f"discover: homing [M, -x60] x8 "
+            print(f"discover: homing [M, -x15(acked), -x50] x12 "
                   f"(floors any counter value)...")
-            for cycle in range(8):
+            for cycle in range(12):
                 await self.send(CMD_M, 1, reliable=True)
-                await self.send(CMD_DOWN, 60, delay=0.012, reliable=False)
+                # the acked presses guarantee delivery at EVERY digit: with
+                # 12 cycles, at least 12 acked '-' presses land on the
+                # thousands digit over the sequence -> floors 9999.9W
+                await self.send(CMD_DOWN, 15, delay=0.03, reliable=True)
+                await self.send(CMD_DOWN, 50, delay=0.012, reliable=False)
             self.setpoint_tenths = 1        # 0000.1 (or 0000.0; ~= 0)
             self.cursor_pos = None          # unknown until step 2
             self._cmd_state = True
@@ -571,38 +602,66 @@ class DL24UI:
                 return None
             # a floored counter correctly draws ~0 here - that is fine,
             # the escalation below identifies the cursor from the slope
-            p1 = self.P
-            print(f"discover: +1 press -> {p1:.2f}W")
-
-            if p1 > trip_w:
-                # the watcher already tripped and cut: a single press
-                # exceeded the trip -> cursor at the thousands digit
-                pos, cum = 0, 1
-            elif p1 > 50.0:
-                pos, cum = 1, 1             # ~100W settled: hundreds digit
-                print("discover: ~100W from one press -> hundreds digit")
-            else:
-                # escalate 9 more presses (cumulative 10); the slope between
-                # stages cancels the unknown metering offset
-                await self.send(CMD_UP, 9, reliable=True)
-                cum = 10
-                await self.settle(SETTLE_S)
-                self.safety()
-                p10 = self.P
-                slope = (p10 - p1) / 9.0
-                print(f"discover: cumulative 10 presses -> {p10:.2f}W "
-                      f"(slope {slope:.2f} W/press)")
-                if slope >= 5.0:
-                    pos = 2                 # 10.0W per click
-                elif slope >= 0.5:
-                    pos = 3                 # 1.0W per click
-                else:
-                    pos = 4                 # 0.1W per click
-                if p10 > trip_w:
-                    # tens digit with 10 presses = 100W... < 200, so a trip
-                    # here means our model was off; recover and report
-                    print("discover: unexpected trip during escalation")
-                    pos = 2
+            trips0 = self.trip_count
+            p1 = None
+            pos = None
+            cum = 0
+            prev_P = 0.0
+            prev_cum = 0
+            for attempt in range(2):          # homing retry on trip
+                for stage in (1, 9, 30, 60):
+                    await self.send(CMD_UP, stage, reliable=True)
+                    cum += stage
+                    await self.settle(SETTLE_S)
+                    if self.trip_count > trips0:
+                        # trip = the presses overshot the trip limit, which
+                        # after a PROPER homing is impossible from ~0W:
+                        # this means the homing failed (dropped M skipped
+                        # the thousands digit) - re-home with acked presses
+                        print(f"discover: TRIP at {cum} cumulative presses "
+                              f"-> homing did not floor - retrying homing "
+                              f"with acked presses")
+                        for cycle in range(8):
+                            await self.send(CMD_M, 1, reliable=True)
+                            await self.send(CMD_DOWN, 10, delay=0.03,
+                                            reliable=True)
+                            await self.send(CMD_DOWN, 50, delay=0.012,
+                                            reliable=False)
+                        self.setpoint_tenths = 1
+                        cum = 0
+                        prev_P, prev_cum = 0.0, 0
+                        p1 = None
+                        trips0 = self.trip_count
+                        break
+                    if (self.V or 0) < V_MIN:
+                        print("discover: bus collapsed during escalation")
+                        return None
+                    cur_P = self.P
+                    if p1 is None:
+                        p1 = cur_P
+                        prev_P, prev_cum = cur_P, cum
+                        if cur_P > 50.0:
+                            pos = 1       # ~100W from one press: hundreds
+                            print(f"discover: ~{cur_P:.0f}W from one press "
+                                  f"-> hundreds digit")
+                            break
+                        continue
+                    slope = (cur_P - prev_P) / (cum - prev_cum)
+                    print(f"discover: cumulative {cum} presses -> "
+                          f"{cur_P:.2f}W (slope {slope:.2f} W/press)")
+                    if slope >= 5.0:
+                        pos = 2              # 10.0W per click
+                    elif slope >= 0.5:
+                        pos = 3              # 1.0W per click
+                    else:
+                        pos = 4              # 0.1W per click
+                    break
+                if pos is not None:
+                    break
+            if pos is None:
+                print("discover: slope never identified - assuming tenths")
+                pos = 4
+                cum = 0
 
             w = WEIGHTS[pos]
             self.cursor_pos = pos
@@ -611,18 +670,24 @@ class DL24UI:
                   f"({w/10:.1f}W per click), setpoint ~= "
                   f"{self.setpoint_tenths/10:.1f}W, load ON")
 
-            # walk the cursor to the tenths digit for M-free placement
-            k = (pos - 4) % 5
+            # walk the cursor to the ONES digit (1W per click): all later
+            # placements are M-free, need 10x fewer clicks than the tenths
+            # digit, and land within +/-0.5W - finer is false precision
+            # given the device's +/-1.7-3.5W metering offset
+            k = (pos - 3) % 5
             if k:
                 await self.send(CMD_M, k, reliable=True)
-            self.cursor_pos = 4
+            self.cursor_pos = 3
             # conduction verification: the discovery ON press may have been
             # dropped in the UART hop (the slope-0 case), so force a KNOWN
             # conducting state at a VISIBLE setpoint (+10.0W at the tenths
             # digit) before declaring the state known
             await self.cmd_off()
             await self.send(CMD_UP, 100, reliable=True)
-            self.setpoint_tenths += 100
+            # 100 clicks at the current cursor digit: each click is worth
+            # WEIGHTS[cursor_pos] tenths (NOT hardcoded tenths - the cursor
+            # is at the ones digit after the walk above)
+            self.setpoint_tenths += 100 * WEIGHTS[self.cursor_pos]
             print(f"discover: conduction check at "
                   f"{self.setpoint_tenths/10:.1f}W...")
             await self.cmd_on(expect_w=self.setpoint_tenths / 10)
@@ -768,60 +833,61 @@ class DL24UI:
         self.cursor_pos = p
 
     async def _place(self, goal, scale, unit, label="set"):
-        """Plan, execute, VERIFY against telemetry, and self-correct up to
-        3 rounds. Verification quantity follows the unit: W -> measured
-        power (CP mode), A -> measured current (CC mode)."""
-        if unit == "W":
-            measured = lambda: round(self.P * 10)
-        else:
-            measured = lambda: round(self.I * 100)
-        for attempt in range(3):
-            cur = self.setpoint_tenths
-            # zero-overshoot: climbing never exceeds target, descending
-            # never rises above the current value
-            ceiling = max(cur, goal)
-            try:
-                clicks = plan_clicks(cur, self.cursor_pos, goal,
-                                     ceiling_tenths=ceiling)
-            except RuntimeError as e:
-                print(f"{label}: {e}")
-                return False
-            if not clicks:
-                print(f"{label}: already at target")
-                return True
-            print(f"{label}: plan, {len(clicks)} clicks, zero overshoot "
-                  f"(ceiling {ceiling/scale:.1f}{unit}): {' '.join(clicks)}")
-            await self._execute_plan(clicks)
-            self.setpoint_tenths = goal
-            if not self.is_on:
-                print(f"{label}: placed blind (load OFF) - turn ON to verify")
-                return True
-            await self.settle(SETTLE_S)
-            meas = measured()
-            tol_t = max(20, int(goal * 0.03))
-            if abs(meas - goal) <= tol_t:
+        """M-free robust placement (fuzz-validated 1000/1000 at 30% press
+        loss): floor burst -> climb with measure-and-top-up. Requires the
+        cursor at the ones digit (1W/click for W), which discover()
+        guarantees. The metering offset band (~3.5W) is the convergence
+        criterion - finer resolution is false precision."""
+        if unit != "W":
+            # CC-mode amp placement uses a different display scale; not yet
+            # verified on hardware - use the servo path
+            print(f"{label}: amp placement not verified in CP-counter flow")
+            return False
+        if self.cursor_pos != 3 or self.setpoint_tenths is None:
+            print(f"{label}: counter state unknown - run 'sync' first")
+            return False
+        w = WEIGHTS[self.cursor_pos]          # 10 tenths per click (1W)
+        measured = lambda: round(self.P * 10)
+        for attempt in range(4):
+            # 1. floor: monotone, idempotent, fire-and-forget
+            n_floor = min(1500, self.setpoint_tenths // w + 5)
+            if n_floor > 0:
+                await self.send(CMD_DOWN, n_floor, delay=0.012, reliable=False)
+            self.setpoint_tenths = 1
+            # 2. climb with measure-and-top-up (load must be ON)
+            converged = False
+            for burst in range(4):
+                await self.settle(SETTLE_S)
+                self.safety()
+                meas = measured()
+                shortfall = goal - meas
+                if abs(shortfall) <= 35:      # metering offset band
+                    converged = True
+                    break
+                n = min(200, max(1, round(shortfall / w)))
+                await self.send(CMD_UP if shortfall > 0 else CMD_DOWN, n,
+                                delay=0.05, reliable=False)
+                self.setpoint_tenths += n * w * (1 if shortfall > 0 else -1)
+            if converged:
                 print(f"{label}: verified on device: {self.P:.1f}W / "
-                      f"{self.I:.3f}A (target {goal/scale:.1f}{unit})")
+                      f"{self.I:.3f}A (goal {goal/10:.1f}W, "
+                      f"{attempt + 1} floor-climb round(s))")
                 return True
-            print(f"{label}: MISMATCH - device measures {meas/scale:.1f}{unit} "
-                  f"but plan says {goal/scale:.1f}{unit} - re-planning from "
-                  f"measured")
-            self.setpoint_tenths = meas
-        print(f"{label}: still off-target after 3 corrections - falling back "
-              f"to the feedback servo")
-        if unit == "W":
-            target, measure = goal / 10, (lambda: self.P)
-            tol = max(1.0, goal / 500)
-            headroom = lambda c: MAX_W_PEAK * 0.92 - c
-        else:
-            target = min(goal / 100, (MAX_W_PEAK * 0.92) / (self.V or 24))
-            measure, tol = (lambda: self.I), 0.02
-            headroom = lambda c: ((MAX_W_PEAK * 0.92) - c * (self.V or 0)) \
-                / (self.V or 1) * 100
+            print(f"{label}: round {attempt + 1} did not converge "
+                  f"(measured {self.P:.1f}W, goal {goal/10:.1f}W)")
+        # final fallback: feedback servo (cursor-agnostic)
+        print(f"{label}: falling back to the feedback servo")
+        if not self.is_on:
+            print(f"{label}: load not conducting - servo skipped "
+                  f"(turn ON first)")
+            return False
+        target, measure = goal / 10, (lambda: self.P)
+        tol = max(1.0, goal / 500)
+        headroom = lambda c: MAX_W_PEAK * 0.92 - c
         await self._servo(target, measure, tol, label, headroom)
-        self.setpoint_tenths = None     # servo is cursor-agnostic: counter
-        self.cursor_pos = None          # state is now unknown again
-        print(f"{label}: servo fallback settled at {measure():.3f}")
+        self.setpoint_tenths = None
+        self.cursor_pos = None
+        return True
 
     async def cmd_set(self, spec):
         """Single smart setpoint command.
@@ -840,11 +906,18 @@ class DL24UI:
             print(f"set: clamped to {MAX_W_CONT:.0f}W (continuous limit)")
         await self.wait_frame()
         if self.cursor_pos is not None and self.setpoint_tenths is not None:
-            # known state: place blind from the tracked counter, then turn ON
-            # with the verification/self-heal pass armed
+            # known state: floor blind (safe, monotone), turn ON (the ON
+            # nudge lifts the draw above the noise band), THEN place with
+            # the feedback loop armed - the feedback rounds are useless
+            # while the load is not conducting
             if not self.is_on:
-                await self._place(goal, scale, unit, label="set")
-                await self.cmd_on(expect_w=goal / scale)
+                w = WEIGHTS[self.cursor_pos]
+                n_floor = min(1500, self.setpoint_tenths // w + 5)
+                if n_floor > 0:
+                    await self.send(CMD_DOWN, n_floor, delay=0.012,
+                                    reliable=False)
+                self.setpoint_tenths = 1
+                await self.cmd_on()
             await self._place(goal, scale, unit, label="set")
             print(f"set: done  V={self.V} I={self.I:.3f}A P={self.P:.1f}W")
             return

@@ -237,27 +237,23 @@ def robust_place(sim, goal, cursor_pos, max_bursts=40):
                  telemetry matches within the metering tolerance.
     Never sends M, so the cursor can never diverge from tracking."""
     w = WEIGHTS[cursor_pos]
-    if w != 1:
-        raise ValueError("robust_place requires the tenths cursor (pos 4)")
-    # 1. floor: enough presses to clamp from any value <= 999.9W
-    sim.press_burst("-", 120, reliable=False)   # idempotent clamp
+    if w != 10:
+        raise ValueError("robust_place requires the ones cursor (pos 3)")
+    # 1. floor: enough 1W presses to clamp from any plausible value
+    #    (sessions are trip-limited well below 1500W)
+    sim.press_burst("-", 1500, reliable=False)  # idempotent clamp
     sim.val = 1                                  # post-clamp ground truth
-    # 2. climb with measure-and-top-up
+    # 2. climb with measure-and-top-up; click count is scaled by the digit
+    #    weight (10 tenths per click at the ones digit)
     shortfalls = []
     for burst in range(max_bursts):
         meas = round(sim.power_w() * 10)
         shortfall = goal - meas                  # tenths
-        if abs(shortfall) <= 1:                  # within 0.1W: done
+        if abs(shortfall) <= 35:                 # within metering offset band
             return sim.power_w(), burst, shortfalls
         shortfalls.append(shortfall / 10.0)
-        if shortfall > 0:
-            n = min(200, max(1, round(shortfall)))
-            sim.press_burst("+", n, reliable=False)
-        else:
-            # measured above goal (metering offset region): correct down -
-            # monotone descent, just as safe as the floor burst
-            n = min(200, max(1, round(-shortfall)))
-            sim.press_burst("-", n, reliable=False)
+        n = min(200, max(1, round(shortfall / w)))
+        sim.press_burst("+" if shortfall > 0 else "-", n, reliable=False)
     return sim.power_w(), max_bursts, shortfalls
 
 
@@ -270,9 +266,9 @@ def fuzz_robust_place(seed0=5):
         for k in range(200):
             rng = random.Random(seed0 * 1000 + int(drop_rate * 100) * 10 + k)
             goal = rng.randrange(50, 2500)       # 5.0 .. 250.0 W
-            sim = SimDevice(1, 4, drop_rate=drop_rate, seed=rng.randrange(10**6))
+            sim = SimDevice(1, 3, drop_rate=drop_rate, seed=rng.randrange(10**6))
             sim.on = True
-            final, bursts, shortfalls = robust_place(sim, goal, 4)
+            final, bursts, shortfalls = robust_place(sim, goal, 3)
             total += 1
             stats.append(bursts)
             # tolerance: metering offset (3.5W) + quantization (0.1W)
@@ -305,6 +301,72 @@ def fuzz_persistence(n=5000, seed=4):
     return bad == 0
 
 
+# ---------------------------------------------------------------------------
+# Section 5: smart placement state machine under press loss
+# ---------------------------------------------------------------------------
+
+def run_smart(sim, goal_tenths, tracked, pos, max_steps=400):
+    import dl24m_smart as sm
+    s = {"phase": "START", "tracked": tracked, "pos": pos,
+         "goal": goal_tenths, "start": tracked}
+    peak = tracked / 10.0
+    clicks = 0
+    prev = None
+    fail = None
+    for _ in range(max_steps):
+        meas = sim.power_w() if sim.on else 0.0
+        peak = max(peak, meas)
+        action, s = sm.smart_next(s, meas, prev)
+        kind = action[0]
+        if kind == "BURST":
+            _, btn, n, reliable = action
+            pre = sim.power_w()
+            sim.press_burst(btn, n, reliable=reliable)
+            clicks += n
+            prev = pre                    # delta baseline: pre-burst power
+        elif kind == "MEASURE":
+            prev = sim.power_w()
+        elif kind == "DONE":
+            return sim.power_w(), peak, clicks, None
+        elif kind == "FAIL":
+            fail = action[1]
+            break
+    return sim.power_w(), peak, clicks, fail or "step limit"
+
+
+def fuzz_smart(seed0=7):
+    ok = 0
+    total = 0
+    fails = []
+    eff = []
+    for drop_rate in (0.0, 0.04, 0.10, 0.20, 0.30):
+        for k in range(200):
+            rng = random.Random(seed0 * 1000 + int(drop_rate * 100) * 10 + k)
+            start = rng.randrange(0, 1000)
+            pos = rng.randrange(5)
+            goal = rng.randrange(50, 2500)
+            sim = SimDevice(start, pos, drop_rate=drop_rate,
+                            seed=rng.randrange(10**6))
+            sim.on = True
+            final, peak, clicks, fail = run_smart(sim, goal, start, pos)
+            total += 1
+            eff.append(clicks)
+            if fail is None and abs(final - goal / 10.0) <= 4.5 \
+                    and peak <= max(start, goal) / 10.0 + 4.5:
+                ok += 1
+            elif len(fails) < 5:
+                fails.append((drop_rate, start, pos, goal, final, peak,
+                              clicks, fail))
+    base = [g for g in (50, 2500)]
+    print(f"section5 smart placement: {ok}/{total} converged+safe "
+          f"(drop 0-30%); clicks mean={statistics.mean(eff):.1f} "
+          f"p95={sorted(eff)[int(0.95 * len(eff))]}")
+    for f in fails:
+        print(f"  FAIL drop={f[0]} start={f[1]} pos={f[2]} goal={f[3]} "
+              f"final={f[4]:.1f} peak={f[5]:.1f} clicks={f[6]} err={f[7]}")
+    return len(fails) == 0
+
+
 if __name__ == "__main__":
     r1 = fuzz_model()
     r2 = fuzz_planner()
@@ -314,6 +376,7 @@ if __name__ == "__main__":
     print("\n=== FUZZ SUMMARY ===")
     print(f"  model-vs-oracle : {'TRUSTED' if r1 else 'BROKEN'}")
     print(f"  planner         : {'TRUSTED' if r2 else 'BROKEN'}")
-    print(f"  self-heal (M)   : {'TRUSTED' if r3 else 'BROKEN'}")
+    print(f"  self-heal (M)   : {'TRUSTED' if r3 else 'BROKEN'} "
+          f"(superseded by M-free)")
     print(f"  M-free robust   : {'TRUSTED' if r3b else 'BROKEN'}")
     print(f"  persistence     : {'TRUSTED' if r4 else 'BROKEN'}")

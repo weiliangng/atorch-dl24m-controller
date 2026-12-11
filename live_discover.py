@@ -10,8 +10,8 @@ async def main():
     ui = DL24UI()
     await ui.connect()
     print(f"bus {ui.V}V")
-    result = await ui.discover()
-    print(f"discover returned: {result}")
+    result = await ui.ensure_synced(max_attempts=3)
+    print(f"sync returned: {result}")
     # independent conduction check: place 30W via the M-free climb and see
     if result and result.get("verified"):
         try:
