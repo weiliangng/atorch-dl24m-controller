@@ -49,6 +49,7 @@ class DL24M:
         self.log_path = "dl24m_debug.log"
         self.trip_count = 0
         self._cmd_state = False
+        self.trip_w = TRIP_W   # per-instance so callers can raise/disable
 
     @property
     def P(self):
@@ -86,9 +87,9 @@ class DL24M:
         self.V = ((data[4] << 16) | (data[5] << 8) | data[6]) / 10.0
         self.I = ((data[7] << 16) | (data[8] << 8) | data[9]) / 1000.0
         # trip: conducting above the limit -> send the off command
-        if self.is_on and self.P > TRIP_W:
+        if self.is_on and self.P > self.trip_w:
             self.trip_count += 1
-            self.log(f"TRIP: {self.P:.1f}W > {TRIP_W:.0f}W -> sending OFF")
+            self.log(f"TRIP: {self.P:.1f}W > {self.trip_w:.0f}W -> sending OFF")
             asyncio.get_running_loop().create_task(self.off_command())
 
     @property
