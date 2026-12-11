@@ -678,16 +678,23 @@ class DL24UI:
             if k:
                 await self.send(CMD_M, k, reliable=True)
             self.cursor_pos = 3
-            # conduction verification: the discovery ON press may have been
-            # dropped in the UART hop (the slope-0 case), so force a KNOWN
-            # conducting state at a VISIBLE setpoint (+10.0W at the tenths
-            # digit) before declaring the state known
+            # CONDUCTION CHECK - at a deliberately SMALL setpoint. The
+            # identification presses above may have inflated the counter
+            # (e.g., 10 presses at the tens digit = +100W), so zero it
+            # first: boot must never conduct above ~10W uninvited.
             await self.cmd_off()
-            await self.send(CMD_UP, 100, reliable=True)
-            # 100 clicks at the current cursor digit: each click is worth
-            # WEIGHTS[cursor_pos] tenths (NOT hardcoded tenths - the cursor
-            # is at the ones digit after the walk above)
-            self.setpoint_tenths += 100 * WEIGHTS[self.cursor_pos]
+            w_ones = WEIGHTS[3]                    # 10 tenths per click (1W)
+            # zero down to ~10W (not to 0): enough headroom for the visible
+            # conduction check, ~half the clicks
+            n_zero = max(0, min(1400, (self.setpoint_tenths - 100)
+                                // w_ones + 50))
+            if n_zero > 0:
+                await self.send(CMD_DOWN, n_zero, delay=0.012,
+                                reliable=False)    # idempotent, drop-tolerant
+                await self.send(CMD_DOWN, 10, delay=0.03, reliable=True)
+            self.setpoint_tenths = max(1, self.setpoint_tenths - n_zero)
+            await self.send(CMD_UP, 10, reliable=True)   # +10.0W visible
+            self.setpoint_tenths += 100            # 10 clicks x 10 tenths
             print(f"discover: conduction check at "
                   f"{self.setpoint_tenths/10:.1f}W...")
             await self.cmd_on(expect_w=self.setpoint_tenths / 10)
@@ -1088,6 +1095,12 @@ HELP_BANNER = ("commands: on off set <v>A|W goto <v>W pos[N] home mode probe "
 async def main(batch=False):
     ui = DL24UI()
     await ui.connect()
+    # every program start: full state discovery (homing + cursor ID)
+    try:
+        await ui.discover()
+        print("startup sync: state known (counter, cursor, on/off)")
+    except Exception as e:
+        print(f"startup sync failed: {e} - run 'sync' or 'pos'+'home' manually")
     loop = asyncio.get_running_loop()
     q: asyncio.Queue = asyncio.Queue()
 

@@ -5,3 +5,4 @@ dl24m_log.csv
 __pycache__/
 *.pyc
 .venv/
+dl24m_test_results.jsonl
