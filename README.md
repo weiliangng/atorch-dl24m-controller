@@ -46,9 +46,10 @@ project turns that into proper remote control anyway:
 
 | File | What it is |
 |---|---|
-| `dl24m_gui.py` | **GUI** (Tkinter) — live telemetry, ON/OFF, planner placement, servo, CSV logging |
+| `dl24m_qt.py` | **GUI** (PySide6 + pyqtgraph) — live rolling plots (power/setpoint, current, voltage), ON/OFF, planner placement, servo, CSV logging |
 | `dl24m_ui.py` | Core library + interactive command-line UI |
 | `dl24m.py` | Earlier minimal CLI (servo only; superseded by `dl24m_ui.py`) |
+| `dl24m_gui.py` | Legacy Tkinter GUI (kept for a dependency-free fallback) |
 
 > Set your load's BLE MAC address in the `ADDRESS` constant at the top of
 > each file (discover it with any BLE scanner; the device advertises as
@@ -57,17 +58,19 @@ project turns that into proper remote control anyway:
 ## Quick start (GUI)
 
 ```bash
-pip install bleak
-python dl24m_gui.py
+pip install bleak PySide6 pyqtgraph
+python dl24m_qt.py
 ```
 
-1. **Connect** — telemetry panel goes live at ~1 Hz.
+1. **Connect** — telemetry panel and rolling plots go live at ~1 Hz
+   (power + setpoint, current, voltage; last 3 minutes, linked axes).
 2. If you've pressed buttons on the device since the last session, read the
    cursor position off the screen, set the spinner, click **Declare pos**.
 3. **Home** — floors the setpoint to `0000.0` (open-loop, can never
    increase power).
 4. Type a target (e.g. `100.0` `W`) → **GoTo (planner)** — lands exactly on
-   the target with zero overshoot.
+   the target with zero overshoot. **Declare val…** lets you start from a
+   value you read off the screen (enables descending placements).
 5. **ON** / **OFF** as needed. Tick **Log CSV** to record at 1 Hz.
 6. Closing the window while the load is ON cuts the load first.
 
