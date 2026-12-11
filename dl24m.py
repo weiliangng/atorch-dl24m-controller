@@ -200,36 +200,65 @@ class DL24M:
 
 
 async def main():
+    goal_w = float(sys.argv[1]) if len(sys.argv) > 1 else 60.0
     d = DL24M()
     await d.connect()
     try:
         await d.sweep()          # counter -> ~0, load OFF
         result = await d.identify()
         print(f"\nidentification result: {result}")
+        if result.get("pos") != "hundreds":
+            print(f"identify ended at '{result.get('pos')}' - expected "
+                  f"hundreds; stopping (rerun to retry)")
+            return
+        base = result["setpoint_w"]           # measured setpoint (offset-inclusive)
+        d.setpoint_tenths = round(base * 10)  # tracked on the measured scale
+        d.cursor_pos = 1                      # hundreds
 
-        # raw cursor/increment commands from the command line:
-        #   python dl24m.py up 1 | down 3 | m 2
-        # Applied after identification, then conducted once so the
-        # before/after measurement shows what actually landed (the ACK
-        # only proves BLE delivery to the module, not the UART hop).
-        args = sys.argv[1:]
-        if args:
-            before = d.P
-            for i in range(0, len(args) - 1, 2):
-                name, n = args[i].lower(), int(args[i + 1])
-                cmd = {"m": CMD_M, "up": CMD_UP, "down": CMD_DOWN}.get(name)
-                if cmd is None:
-                    print(f"unknown command: {name}")
-                    continue
-                print(f"pressing {name} x{n} (acked)...")
-                for _ in range(n):
-                    await d.press(cmd, reliable=True)
-            await d.on_command()
-            await asyncio.sleep(4.0)
-            before = result.get("setpoint_w", d.P)   # true setpoint, not decay
-            print(f"result: {before:.1f}W -> {d.P:.1f}W "
-                  f"(delta {d.P - before:+.1f}W)")
+        # --- cursor: hundreds -> tens, SLOW presses (100ms pause, press,
+        #     100ms pause) so the device cannot miss the move ---
+        print("cursor: hundreds -> tens (M x4, slow)...")
+        for _ in range(4):
+            await asyncio.sleep(0.1)
+            await d.press(CMD_M, reliable=True)
+            await asyncio.sleep(0.1)
+        d.cursor_pos = 2                      # tens: 10W per click
+
+        # --- confirmation: +1 click at tens = +10W; conduct 5s and check
+        #     the increase is 5..50W (offset cancels in the delta) ---
+        await d.press(CMD_UP, reliable=True)
+        d.setpoint_tenths += 100              # +10.0W
+        print("confirmation: +1 click, ON 5s...")
+        await d.on_command()
+        await asyncio.sleep(5.0)
+        increase = d.P - base
+        print(f"confirmation: increase {increase:+.1f}W (expect ~+10W)")
+        if not (5.0 < increase < 50.0):
+            print("confirmation FAILED - cursor not at the tens digit; "
+                  "stopping (load OFF)")
             await d.off_command()
+            return
+        await d.off_command()
+        await asyncio.sleep(1.0)
+
+        # --- placement: delta between home (0) and setpoint, in 10W clicks
+        #     at the tens digit ---
+        delta = goal_w - d.setpoint_tenths / 10.0
+        n = round(delta / 10.0)
+        print(f"placing {goal_w:.1f}W: delta {delta:+.1f}W -> "
+              f"{n} clicks at the tens digit")
+        btn = CMD_UP if n > 0 else CMD_DOWN
+        for _ in range(abs(n)):
+            await asyncio.sleep(0.05)
+            await d.press(btn, reliable=True)
+        d.setpoint_tenths = int(goal_w * 10)
+
+        # --- show the result ---
+        await d.on_command()
+        await asyncio.sleep(4.0)
+        print(f"placed: measured {d.P:.1f}W (goal {goal_w:.1f}W, "
+              f"metering offset included)")
+        await d.off_command()
     finally:
         try:
             # only send OFF if the load is conducting AND we last commanded
