@@ -206,7 +206,38 @@ async def main():
         await d.sweep()          # counter -> ~0, load OFF
         result = await d.identify()
         print(f"\nidentification result: {result}")
+
+        # raw cursor/increment commands from the command line:
+        #   python dl24m.py up 1 | down 3 | m 2
+        # Applied after identification, then conducted once so the
+        # before/after measurement shows what actually landed (the ACK
+        # only proves BLE delivery to the module, not the UART hop).
+        args = sys.argv[1:]
+        if args:
+            before = d.P
+            for i in range(0, len(args) - 1, 2):
+                name, n = args[i].lower(), int(args[i + 1])
+                cmd = {"m": CMD_M, "up": CMD_UP, "down": CMD_DOWN}.get(name)
+                if cmd is None:
+                    print(f"unknown command: {name}")
+                    continue
+                print(f"pressing {name} x{n} (acked)...")
+                for _ in range(n):
+                    await d.press(cmd, reliable=True)
+            await d.on_command()
+            await asyncio.sleep(4.0)
+            before = result.get("setpoint_w", d.P)   # true setpoint, not decay
+            print(f"result: {before:.1f}W -> {d.P:.1f}W "
+                  f"(delta {d.P - before:+.1f}W)")
+            await d.off_command()
     finally:
+        try:
+            # only send OFF if the load is conducting AND we last commanded
+            # ON - otherwise a redundant OK toggles it back on
+            if d.is_on and d._cmd_state:
+                await d.off_command()
+        except Exception:
+            pass
         await d.disconnect()
 
 
