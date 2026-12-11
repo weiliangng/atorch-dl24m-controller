@@ -7,3 +7,5 @@ __pycache__/
 .venv/
 dl24m_test_results.jsonl
 debug.log
+dl24m_debug.log
+dl24m_sweep.log
