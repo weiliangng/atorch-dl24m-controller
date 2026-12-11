@@ -19,7 +19,6 @@ CLI:  python dl24m.py
 """
 
 import asyncio
-import json
 import sys
 import time
 
