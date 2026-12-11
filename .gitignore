@@ -1,0 +1,7 @@
+# telemetry logs
+dl24m_log.csv
+*.csv
+
+__pycache__/
+*.pyc
+.venv/
