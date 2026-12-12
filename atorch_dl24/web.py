@@ -289,7 +289,7 @@ document.addEventListener("keydown", ev => {
   }
 });
 
-log("ready - polls once a second; a set takes ~10-20 s");
+log("ready - polls once a second; a set takes ~5-8 s");
 refresh();
 setInterval(refresh, 1000);
 </script>

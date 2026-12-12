@@ -73,6 +73,7 @@ class Config:
     cursor_gap: float = 0.12
     burst_settle: float = 0.3  # pause after a burst so the device can drain
     settle_timeout: float = 6.0
+    fresh_delay: float = 0.2  # pause before sampling, so a frame cannot be stale
     state_path: Path | str = DEFAULT_STATE_FILE
     autorecover: bool = True
     save_state: bool = True
@@ -355,36 +356,52 @@ class DL24M:
             state = "steady"
         return {"state": state, "report": last, "samples": samples, "powers": powers}
 
+    async def _fresh(self, delay: float | None = None) -> Report:
+        """Wait for a report composed *after* now.
+
+        The stream is 1 Hz, so a frame can already be in flight when a press
+        goes out.  A short pause guarantees the next frame reflects the press
+        rather than the state before it - which is what makes one sample
+        enough to see a transition, instead of timing several frames.
+        """
+        if delay is None:
+            delay = self.cfg.fresh_delay
+        if delay:
+            await asyncio.sleep(delay)
+        return await self.wait(1)
+
+    def _idle_threshold(self) -> float:
+        """Power below which nothing meaningful can be flowing."""
+        return max(self.cfg.idle_w, 0.5 * self._expect_power(self.state.setpoint_w))
+
     async def ensure_idle(self, max_toggles: int = 3, fast: bool = True) -> Report:
         """Make sure no current is flowing (the MOSFET may still be armed)."""
-        recent = self.link.last_report
-        if fast and recent is not None and self.link.report_age < 2.5:
-            if recent.power < self.cfg.idle_w:
-                self.state.load = "off"
-                return recent
+        report = self.link.last_report
+        if not (fast and report is not None and self.link.report_age < 1.5):
+            report = await self._fresh(0.0)
         trips_at_entry = self.trip_count
         for attempt in range(max_toggles + 1):
-            if self._trip_task is not None and not self._trip_task.done():
-                # an emergency stop is in flight: let it land, then look again
-                await self._trip_task
-                continue
-            verdict = await self._classify()
-            report = verdict["report"]
-            if verdict["state"] != "steady":
+            if report.power <= self._idle_threshold():
                 # idle, or the tail of a switch-off: nothing significant flows
                 self.state.load = "off"
                 return report
             if attempt == max_toggles:
                 break
             await self._wait_hold()
+            if self._trip_task is not None and not self._trip_task.done():
+                # an emergency stop is in flight: let it land, then look again
+                await self._trip_task
+                report = await self._fresh()
+                continue
             if self.trip_count > trips_at_entry:
                 continue  # the safety trip already switched the load off
             self.log.info(
-                "load drawing %.2f W steadily - pressing OK to stop (attempt %d)",
+                "load drawing %.2f W - pressing OK to stop (attempt %d)",
                 report.power,
                 attempt + 1,
             )
             await self._press(Button.OK)
+            report = await self._fresh()
         raise DeviceError(
             f"load still drawing {report.power:.2f} W after {max_toggles} OK presses"
         )
@@ -399,14 +416,13 @@ class DL24M:
         expect = self._expect_power(self.state.setpoint_w)
         trips_at_entry = self.trip_count
         recent = self.link.last_report
-        if recent is not None and self.link.report_age < 2.5 and recent.power >= expect:
+        if recent is not None and self.link.report_age < 1.5 and recent.power >= expect:
             # a power load holds its setpoint, so one fresh frame is enough
             self.state.load = "on"
             return recent
+        report = await self._fresh(0.0) if recent is None else recent
         for attempt in range(max_toggles + 1):
-            verdict = await self._classify()
-            report = verdict["report"]
-            if verdict["state"] == "steady" and report.power >= expect:
+            if report.power >= expect:
                 self.state.load = "on"
                 return report
             if attempt == max_toggles:
@@ -414,15 +430,12 @@ class DL24M:
             await self._wait_hold()
             if self.trip_count > trips_at_entry:
                 continue
-            if verdict["state"] == "decaying":
-                # still coasting down from a previous switch-off; give it time
-                await self.wait(2)
-                continue
             self.log.info(
                 "no power at a %.1f W setpoint - pressing OK to start",
                 self.state.setpoint_w,
             )
             await self._press(Button.OK)
+            report = await self._fresh()
         raise DeviceError(
             f"load did not reach its {self.state.setpoint_w:.1f} W setpoint"
         )

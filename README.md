@@ -96,7 +96,7 @@ step:     1 W  10 W  100 W  1000 W  0.1 W      <- measured, not assumed
   upward and `−` clamps at zero.
 * `OK` toggles the load.
 
-`calibrate` measures that map (one protected blip per position, ~25 s), stores
+`calibrate` measures that map (one protected blip per position, ~90 s), stores
 it in `dl24m_state.json`, and every later session just tracks SET presses.
 
 `set <watts>` then: move the cursor to the 10 W digit → click whole tens →
@@ -140,6 +140,24 @@ off?": a decaying tail looks exactly like a load running at a few watts. The
 controller classifies **steady vs decaying** (a power load holds its
 setpoint; a switch-off falls), which is also why the old script's blunt
 `I < 0.25 A` convention exists.
+
+### Where the latency goes
+
+The BLE link is held open for the life of the server; `ping`/`status` answer in
+**~3 ms** and a redundant `on`/`off` in ~10 ms. What costs time is the 1 Hz
+report stream plus the settling needed to be sure a command took effect:
+
+| operation | time | why |
+|---|---|---|
+| `status`, redundant `on`/`off` | ~3-10 ms | nothing to wait for |
+| `on` / `off` | ~1.0 s | press OK, wait one post-press frame (~0.2 s guard + up to 1 s) |
+| `set` | ~5-8 s | placement + one verification blip (on, 3 samples, off) |
+| `set ... run` | ~5 s | the blip doubles as the switch-on |
+| `calibrate` | ~90 s | five probes, one of which has to be cut by the trip |
+
+The old numbers for the same calls were 8055 ms (`on`), 8054 ms (`off`) and
+20943 ms (`set`), all spent waiting for four-frame shape classifications that
+one post-press sample makes unnecessary.
 
 ---
 

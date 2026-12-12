@@ -23,6 +23,7 @@ class DeviceTestCase(unittest.IsolatedAsyncioTestCase):
         config.press_gap = 0.0
         config.cursor_gap = 0.0
         config.burst_settle = 0.0
+        config.fresh_delay = 0.0
         for key, value in cfg.items():
             if key in ("steps", "setpoint", "on"):
                 continue
