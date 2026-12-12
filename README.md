@@ -226,6 +226,10 @@ python -m atorch_dl24 send '{"cmd":"status"}'
 python -m atorch_dl24 shell                # old stdin contract
 ```
 
+On Windows, `serve.cmd` in the repo root does `serve --open` in a console
+window, so the dashboard is a double-click. Extra flags pass through
+(`serve.cmd --deadman 300`).
+
 `set` leaves the load **off** unless `--run` is given, matching the old
 script's behaviour. `dl24m.py` and `dl24m_cli.py` remain as shims, so
 `cap_load_guard.ps1` keeps working unchanged.
