@@ -142,6 +142,19 @@ class RecoveryTests(DeviceTestCase):
         self.assertEqual(self.fake.setpoint, 100.0)
         self.assertTrue(placed["measurement"]["match"])
 
+    async def test_trim_rebases_the_tracked_setpoint(self):
+        dev = self.make(trip_w=1200)
+        await dev.calibrate()
+        await dev.set_watts(60, verify=False)
+        self.assertEqual(self.fake.setpoint, 60.0)
+        # one DOWN click vanishes on the wire: the device lands 10 W high
+        self.fake.drop_down = 1
+        placed = await dev.set_watts(30)
+        self.assertEqual(self.fake.setpoint, 30.0)
+        self.assertEqual(dev.state.setpoint_w, 30.0)  # tracking follows the target
+        self.assertTrue(placed["measurement"]["match"])
+        self.assertIn("trimmed", placed)
+
     async def test_state_survives_a_restart(self):
         dev = self.make(trip_w=1200)
         await dev.calibrate()

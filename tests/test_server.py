@@ -138,6 +138,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         status, _ = await self.server._http_route("GET", "/nope", b"")
         self.assertEqual(status, 404)
 
+    async def test_dashboard_is_served(self):
+        status, payload, ctype = await self.server._http_dispatch("GET", "/", b"")
+        self.assertEqual(status, 200)
+        self.assertTrue(ctype.startswith("text/html"))
+        self.assertIn(b"<!doctype html", payload.lower())
+        self.assertIn(b"Load ON", payload)
+        self.assertIn(b"/cmd", payload)
+
     async def test_watch_streams_telemetry(self):
         loop = asyncio.get_running_loop()
 

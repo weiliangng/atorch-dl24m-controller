@@ -168,6 +168,15 @@ async def cmd_resync(args) -> int:
     return await _with_device(args, action)
 
 
+async def cmd_zero(args) -> int:
+    async def action(device: DL24M) -> int:
+        await device.zero_counter()
+        print("setpoint counter zeroed (load not switched)")
+        return 0
+
+    return await _with_device(args, action)
+
+
 async def cmd_align(args) -> int:
     async def action(device: DL24M) -> int:
         print(json.dumps(await device.align(), indent=2))
@@ -279,6 +288,12 @@ async def cmd_serve(args) -> int:
     urls = await server.start()
     LOG.info("ready - %s", ", ".join(urls))
     print("READY " + " ".join(urls), flush=True)
+    if args.http_port:
+        LOG.info("dashboard: http://%s:%d/", args.http_host, args.http_port)
+        if args.open_browser:
+            import webbrowser
+
+            webbrowser.open(f"http://{args.http_host}:{args.http_port}/")
     try:
         await server.serve_forever()
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -419,6 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("align", cmd_align, "re-anchor the cursor map from one measurement"),
         ("recover", cmd_recover, "zero the counter and re-learn everything"),
         ("resync", cmd_resync, "check the tracked setpoint"),
+        ("zero", cmd_zero, "drive the setpoint counter to zero (DOWN only)"),
         ("verify", cmd_verify, "measure and compare with the setpoint"),
     ):
         p = sub.add_parser(name, help=text)
@@ -445,7 +461,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--udp-host", default="127.0.0.1")
     p.add_argument("--udp-port", type=int, default=5599)
     p.add_argument("--http-host", default="127.0.0.1")
-    p.add_argument("--http-port", type=int, default=5600, help="0 disables HTTP")
+    p.add_argument("--http-port", type=int, default=5600, help="0 disables HTTP + dashboard")
+    p.add_argument("--open", dest="open_browser", action="store_true", help="open the dashboard in a browser")
     p.add_argument("--deadman", type=float, default=0.0, help="switch off after N s without requests (0 = off)")
     p.add_argument("--no-autorecover", action="store_true")
     add_common(p)
@@ -473,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
         "align": cmd_align,
         "recover": cmd_recover,
         "resync": cmd_resync,
+        "zero": cmd_zero,
         "verify": cmd_verify,
         "press": cmd_press,
         "monitor": cmd_monitor,

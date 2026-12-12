@@ -22,6 +22,7 @@ class FakeLoad:
         self.presses = 0
         self.history = []
         self.drop_up = 0  # number of UP presses to swallow
+        self.drop_down = 0  # number of DOWN presses to swallow
 
     def press(self, button):
         self.presses += 1
@@ -35,6 +36,9 @@ class FakeLoad:
                 return
             self.setpoint = round(min(self.setpoint + self.steps[self.cursor], 9999.9), 1)
         elif key == DOWN:
+            if self.drop_down:
+                self.drop_down -= 1
+                return
             self.setpoint = round(max(self.setpoint - self.steps[self.cursor], 0.0), 1)
         elif key == OK:
             self.on = not self.on

@@ -355,8 +355,13 @@ class DL24M:
             state = "steady"
         return {"state": state, "report": last, "samples": samples, "powers": powers}
 
-    async def ensure_idle(self, max_toggles: int = 3) -> Report:
+    async def ensure_idle(self, max_toggles: int = 3, fast: bool = True) -> Report:
         """Make sure no current is flowing (the MOSFET may still be armed)."""
+        recent = self.link.last_report
+        if fast and recent is not None and self.link.report_age < 2.5:
+            if recent.power < self.cfg.idle_w:
+                self.state.load = "off"
+                return recent
         trips_at_entry = self.trip_count
         for attempt in range(max_toggles + 1):
             if self._trip_task is not None and not self._trip_task.done():
@@ -393,6 +398,11 @@ class DL24M:
             )
         expect = self._expect_power(self.state.setpoint_w)
         trips_at_entry = self.trip_count
+        recent = self.link.last_report
+        if recent is not None and self.link.report_age < 2.5 and recent.power >= expect:
+            # a power load holds its setpoint, so one fresh frame is enough
+            self.state.load = "on"
+            return recent
         for attempt in range(max_toggles + 1):
             verdict = await self._classify()
             report = verdict["report"]
@@ -515,27 +525,33 @@ class DL24M:
         await self._classify()
         return False
 
-    async def _measure(self, frames: int = 2) -> list[Report]:
+    async def _measure(self, frames: int = 2, leave_on: bool = False) -> list[Report]:
         """Switch the load on, sample ``frames`` reports, switch it off.
 
         If the load refuses to conduct (a stale setpoint, or a setpoint below
         what the source can drive) the reports are returned anyway - the
         caller compares measured power against the expected value, which is
         exactly how a wrong setpoint is detected.
+
+        ``leave_on`` skips the final switch-off, which is what "set and run"
+        wants: the verification blip doubles as the switch-on.
         """
         # a blip must never be allowed to run away: if the setpoint is not
         # what we think it is, cut it at the first frame above this
         self._trip_override = min(
             self.cfg.trip_w, max(25.0, 3.0 * self.state.setpoint_w)
         )
+        started = True
         try:
             await self._ensure_conducting()
         except DeviceError as exc:
+            started = False
             self.log.warning("measurement blip could not start the load: %s", exc)
         try:
             reports = await self.collect(frames)
         finally:
-            await self.ensure_idle()
+            if not (leave_on and started):
+                await self.ensure_idle()
             self._trip_override = None
         return reports
 
@@ -682,31 +698,40 @@ class DL24M:
             "cursor_step_w": self.state.cursor_step,
         }
 
-    async def _trim_locked(self, residual_w: float, quantum: float = 1.0) -> dict | None:
+    async def _trim_locked(
+        self, residual_w: float, target_w: float, quantum: float = 1.0
+    ) -> dict | None:
         """Correct a small setpoint error using the measured power.
 
         The tracked setpoint can drift from the device's by a few watts (a
-        lost click, or the device's own rounding), which a percentage
-        tolerance would let through.  Because the load is a power load, the
-        measured residual *is* the error, so it can be clicked away directly
-        instead of re-learning the whole cursor map.
+        lost click, more often than not), which a percentage tolerance would
+        let through.  Because the load is a power load, the measured residual
+        *is* the error, so it can be clicked away directly instead of
+        re-learning the whole cursor map.
+
+        Afterwards the tracked setpoint is set to the *target*: the clicks were
+        computed from the measurement, so the device now sits at the target and
+        keeping the old (wrong) bookkeeping would reintroduce the error on the
+        next set.
         """
         clicks = int(round(residual_w / quantum))
         if clicks == 0 or abs(clicks) > 20:
             return None
         await self._move_cursor_to(quantum)
         await self._press(Button.DOWN if clicks > 0 else Button.UP, abs(clicks))
-        self.state.setpoint_w = round(self.state.setpoint_w - clicks * quantum, 3)
+        self.state.setpoint_w = round(target_w, 3)
         self.save_state()
         self.log.info(
-            "trimmed the setpoint by %+d click(s) of %.1f W -> %.1f W",
+            "trimmed %+d click(s) of %.1f W; setpoint is now tracked as %.1f W",
             -clicks,
             quantum,
             self.state.setpoint_w,
         )
         return {"clicks": -clicks, "step_w": quantum, "setpoint_w": self.state.setpoint_w}
 
-    async def _verify_locked(self, target_w: float | None = None) -> dict:
+    async def _verify_locked(
+        self, target_w: float | None = None, leave_on: bool = False
+    ) -> dict:
         """Blip the load on and compare measured power with the target.
 
         ``target_w`` is what the caller asked for; the tracked setpoint may
@@ -716,7 +741,7 @@ class DL24M:
         setpoint = self.state.setpoint_w
         expected = setpoint if target_w is None else target_w
         trips_before = self.trip_count
-        reports = await self._measure(frames=self.cfg.verify_frames)
+        reports = await self._measure(frames=self.cfg.verify_frames, leave_on=leave_on)
         power = sum(r.power for r in reports) / max(len(reports), 1)
         peak = max((r.power for r in reports), default=0.0)
         tolerance = max(1.5, 0.06 * expected)
@@ -754,7 +779,9 @@ class DL24M:
 
             do_verify = bool(self.cfg.verify_frames) if verify is None else verify
             if do_verify and self.state.setpoint_w >= self.cfg.min_conducting_w:
-                measurement = await self._verify_locked(target_w)
+                # "set and run" keeps the load on after the verification blip
+                leave_on = bool(run) and self.state.setpoint_w >= self.cfg.min_conducting_w
+                measurement = await self._verify_locked(target_w, leave_on=leave_on)
                 placed["measurement"] = measurement
                 if (
                     not measurement["match"]
@@ -768,7 +795,11 @@ class DL24M:
                         "raise the setpoint"
                     )
                 elif not measurement["match"] and self.cfg.autorecover:
-                    trimmed = await self._trim_locked(measurement["residual_w"], precision_w)
+                    if leave_on:
+                        await self.ensure_idle()
+                    trimmed = await self._trim_locked(
+                        measurement["residual_w"], target_w, precision_w
+                    )
                     if trimmed:
                         placed.update(trimmed=trimmed)
                         placed["measurement"] = await self._verify_locked(target_w)
@@ -791,7 +822,10 @@ class DL24M:
                                 placed["measurement"] = await self._verify_locked(target_w)
 
             if run and self.state.setpoint_w >= self.cfg.min_conducting_w:
-                await self._ensure_conducting()
+                if placed.get("measurement", {}).get("tripped"):
+                    placed["note"] = "not switched on: the verification tripped the safety limit"
+                elif not self.conducting:
+                    await self._ensure_conducting()
             elif run:
                 self.notes.append(
                     "run requested below the conduction threshold - the load was armed "

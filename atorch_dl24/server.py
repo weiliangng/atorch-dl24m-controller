@@ -384,6 +384,7 @@ class Server:
     # ------------------------------------------------------------------ HTTP
 
     async def _http_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        ctype = "application/json"
         try:
             request_line = await asyncio.wait_for(reader.readline(), 10)
             if not request_line:
@@ -401,14 +402,15 @@ class Server:
             length = int(headers.get("content-length", "0") or 0)
             if length:
                 body = await reader.readexactly(length)
-            status, payload = await self._http_route(method.upper(), path, body)
+            status, payload, ctype = await self._http_dispatch(method.upper(), path, body)
         except Exception as exc:  # noqa: BLE001
             status, payload = 500, {"ok": False, "error": {"type": "internal", "message": str(exc)}}
-        data = (json.dumps(payload, indent=2) + "\n").encode()
+        data = payload if isinstance(payload, bytes) else (json.dumps(payload, indent=2) + "\n").encode()
         head = (
             f"HTTP/1.1 {status} {_HTTP_REASONS.get(status, 'OK')}\r\n"
-            "Content-Type: application/json\r\n"
+            f"Content-Type: {ctype}\r\n"
             f"Content-Length: {len(data)}\r\n"
+            "Cache-Control: no-store\r\n"
             "Connection: close\r\n\r\n"
         ).encode()
         writer.write(head + data)
@@ -417,11 +419,21 @@ class Server:
         finally:
             writer.close()
 
+    async def _http_dispatch(self, method: str, path: str, body: bytes):
+        """Route a request; the dashboard is HTML, everything else is JSON."""
+        route = path.split("?")[0].rstrip("/") or "/"
+        if route in ("/", "/ui") and method == "GET":
+            from .web import INDEX_HTML
+
+            return 200, INDEX_HTML.encode(), "text/html; charset=utf-8"
+        status, payload = await self._http_route(method, path, body)
+        return status, payload, "application/json"
+
     async def _http_route(self, method: str, path: str, body: bytes) -> tuple[int, dict]:
         route = path.split("?")[0].rstrip("/") or "/"
-        if route in ("/", "/help"):
+        if route == "/help":
             return 200, {"ok": True, "result": await self.handler.cmd_help({}),
-                         "usage": "GET /status, POST /cmd with a JSON body"}
+                         "usage": "GET / for the dashboard, GET /status, POST /cmd"}
         if route == "/status" and method == "GET":
             return 200, {"ok": True, "result": await self.handler.cmd_status({}),
                          "state": self.handler.compact()}

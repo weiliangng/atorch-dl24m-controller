@@ -156,8 +156,24 @@ Override with `--address` or `--name`.
 
 ---
 
-## 6. CLI
+## 5. Human dashboard
 
+```bash
+python -m atorch_dl24 serve --open      # opens http://127.0.0.1:5600/
+```
+
+Live power / voltage / current / temperature, a two-minute power trace with
+the setpoint as a dashed line, and controls that map straight onto the API:
+
+* `Load ON` / `Load OFF`
+* setpoint box + slider, `−10 −1 +1 +10`, `Set`, `Set & run`, `Verify`, `Zero`
+* keyboard: `space` toggles the load, `↑`/`↓` nudge by 1 W (`shift` = 10 W)
+* a log of every action, including whether the verification matched
+
+It is one self-contained page (no CDN, no build step) talking to the same
+`/cmd` endpoint an agent would use, so anything you can click is scriptable.
+
+## 6. CLI
 ```bash
 python -m atorch_dl24 status [--json]      # telemetry + tracked state
 python -m atorch_dl24 set 60 [--run]       # programme; verifies with a blip
@@ -170,7 +186,8 @@ python -m atorch_dl24 align                # cheap re-anchor
 python -m atorch_dl24 recover              # zero + full re-learn
 python -m atorch_dl24 resync               # check persisted state
 python -m atorch_dl24 press up 5           # raw button presses
-python -m atorch_dl24 serve [--deadman N]  # UDP :5599 + HTTP :5600
+python -m atorch_dl24 zero                 # drive the counter to 0 (DOWN only)
+python -m atorch_dl24 serve [--open] [--deadman N]   # UDP :5599 + HTTP :5600
 python -m atorch_dl24 send '{"cmd":"status"}'
 python -m atorch_dl24 shell                # old stdin contract
 ```
@@ -220,6 +237,9 @@ curl -s localhost:5600/status
 curl -s -X POST localhost:5600/cmd -d '{"cmd":"set","watts":60,"run":true}'
 curl -s 'localhost:5600/set?watts=60&run=1'    # shorthand
 ```
+
+`GET /` serves the [dashboard](#5-human-dashboard); `/help` returns the command
+list as JSON.
 
 ### Commands
 
