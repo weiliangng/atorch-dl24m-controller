@@ -101,7 +101,10 @@ it in `dl24m_state.json`, and every later session just tracks SET presses.
 
 `set <watts>` then: move the cursor to the 10 W digit → click whole tens →
 move to the 1 W digit → click the remainder → blip the load on for three
-frames and compare measured power against the setpoint.
+frames and compare measured power against the **requested** target. If it is
+off by a few watts the setpoint is trimmed closed-loop (the residual is
+clicked away on the 1 W digit, which is possible because the load is a power
+load), so `set 60` really does leave it drawing 60 W.
 
 ### Self-healing
 
@@ -125,7 +128,7 @@ tracking is stale → re-zero).
 
 | behaviour | observation |
 |---|---|
-| power tracking | measured ≈ setpoint + ~0.8 W (10 → 10.7, 30 → 30.25, 120 → 120.2 W) |
+| power tracking | measured ≈ target: 5 → 5.1, 30 → 30.3, 45 → 45.0, 60 → 60.0, 90 → 90.3, 120 → 120.2, 150 → 147.4 W |
 | minimum conduction | 1 W setpoint draws nothing, 5 W conducts; verification is skipped below `min_conducting_w` (3 W) |
 | thousands digit | clamps at ~19 A ≈ 410 W, i.e. the supply's limit, not the setpoint |
 | switch-off transient | 100 W → ~8 W at +1 s, then ≈13 %/s decay to <2 W after ~12 s |
@@ -193,10 +196,14 @@ $ python -m atorch_dl24 send '{"id":1,"cmd":"set","watts":45,"run":true}'
 {"id":1,"ok":true,"cmd":"set",
  "result":{"setpoint_w":45.0,"requested_w":45.0,"was_w":0.0,
            "moves":[{"step_w":10.0,"clicks":4},{"step_w":1.0,"clicks":5}],
-           "measurement":{"measured_w":45.6,"residual_w":0.6,"match":true,"tripped":false}},
- "state":{"load":"on","conducting":true,"setpoint_w":45.0,"voltage_v":23.6,
-          "current_a":1.932,"power_w":45.6,"trips":0,"calibrated":true}}
+           "measurement":{"setpoint_w":45.0,"expected_w":45.0,"measured_w":44.95,
+                          "residual_w":-0.05,"match":true,"tripped":false}},
+ "state":{"load":"on","conducting":true,"setpoint_w":45.0,"voltage_v":23.5,
+          "current_a":1.911,"power_w":44.91,"trips":0,"calibrated":true}}
 ```
+
+Read-only commands never draw power: connecting is passive, and the
+verification blip only happens on `set` / `verify` / `resync`.
 
 Shortcuts are accepted too (`status`, `set 45 run`, `off`), and a JSON *list*
 is executed in order. `watch` streams 1 Hz telemetry datagrams back to the

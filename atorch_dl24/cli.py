@@ -44,6 +44,11 @@ def add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-w", type=float, default=350.0, help="maximum programmable setpoint")
     parser.add_argument("--trip-w", type=float, default=380.0, help="over-power trip threshold")
     parser.add_argument("--no-verify", action="store_true", help="skip the verification blip")
+    parser.add_argument(
+        "--verify-on-connect",
+        action="store_true",
+        help="check the persisted setpoint at startup (draws power for a few seconds)",
+    )
     parser.add_argument("--verbose", "-v", action="store_true")
 
 
@@ -60,7 +65,7 @@ async def _with_device(args, action) -> int:
     config = config_from_args(args)
     device = DL24M(config, log=LOG)
     try:
-        await device.connect(verify=not getattr(args, "no_verify", False))
+        await device.connect(verify=bool(getattr(args, "verify_on_connect", False)))
     except Exception as exc:  # noqa: BLE001
         print(f"connect failed: {exc}", file=sys.stderr)
         return 2
@@ -259,7 +264,7 @@ async def cmd_serve(args) -> int:
     device = DL24M(config, log=LOG)
     LOG.info("connecting to the load ...")
     try:
-        await device.connect(verify=not args.no_verify)
+        await device.connect(verify=args.verify_on_connect)
     except Exception as exc:  # noqa: BLE001
         LOG.error("connect failed: %s", exc)
         return 2

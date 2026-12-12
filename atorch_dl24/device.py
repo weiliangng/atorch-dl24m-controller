@@ -196,7 +196,14 @@ class DL24M:
 
     # --------------------------------------------------------------- lifecycle
 
-    async def connect(self, verify: bool = True) -> dict:
+    async def connect(self, verify: bool = False) -> dict:
+        """Connect and (optionally) check the persisted setpoint.
+
+        ``verify=True`` draws power for a few seconds, so it is opt-in: a
+        read-only command like ``status`` must never energise the load.  Every
+        ``set`` verifies itself anyway, which is what actually catches a stale
+        setpoint.
+        """
         if self.cfg.address:
             self.link.address = self.cfg.address
         elif self.state.address:
@@ -205,11 +212,16 @@ class DL24M:
         self.state.address = self.link.address or ""
         await self.link.wait_reports(1, timeout=8.0)
         result: dict = {"checked": False}
-        if verify and self.state.calibrated:
+        if verify:
             result = await self.resync()
             if not result.get("ok", True) and self.cfg.autorecover:
                 self.log.warning("state check failed (%s) - recalibrating", result.get("reason"))
                 result["recalibrated"] = await self.calibrate()
+        else:
+            # passive only: telemetry can prove the load is running, but a
+            # decaying switch-off tail must not be mistaken for it
+            if self.conducting:
+                self.state.load = "on"
         self.save_state()
         return result
 
@@ -670,20 +682,52 @@ class DL24M:
             "cursor_step_w": self.state.cursor_step,
         }
 
-    async def _verify_locked(self) -> dict:
+    async def _trim_locked(self, residual_w: float, quantum: float = 1.0) -> dict | None:
+        """Correct a small setpoint error using the measured power.
+
+        The tracked setpoint can drift from the device's by a few watts (a
+        lost click, or the device's own rounding), which a percentage
+        tolerance would let through.  Because the load is a power load, the
+        measured residual *is* the error, so it can be clicked away directly
+        instead of re-learning the whole cursor map.
+        """
+        clicks = int(round(residual_w / quantum))
+        if clicks == 0 or abs(clicks) > 20:
+            return None
+        await self._move_cursor_to(quantum)
+        await self._press(Button.DOWN if clicks > 0 else Button.UP, abs(clicks))
+        self.state.setpoint_w = round(self.state.setpoint_w - clicks * quantum, 3)
+        self.save_state()
+        self.log.info(
+            "trimmed the setpoint by %+d click(s) of %.1f W -> %.1f W",
+            -clicks,
+            quantum,
+            self.state.setpoint_w,
+        )
+        return {"clicks": -clicks, "step_w": quantum, "setpoint_w": self.state.setpoint_w}
+
+    async def _verify_locked(self, target_w: float | None = None) -> dict:
+        """Blip the load on and compare measured power with the target.
+
+        ``target_w`` is what the caller asked for; the tracked setpoint may
+        legitimately differ from it by the amount the trim removed.  Without
+        a target the tracked setpoint is used.
+        """
         setpoint = self.state.setpoint_w
+        expected = setpoint if target_w is None else target_w
         trips_before = self.trip_count
         reports = await self._measure(frames=self.cfg.verify_frames)
         power = sum(r.power for r in reports) / max(len(reports), 1)
         peak = max((r.power for r in reports), default=0.0)
-        tolerance = max(2.0, 0.15 * setpoint)
+        tolerance = max(1.5, 0.06 * expected)
         tripped = self.trip_count > trips_before
         return {
             "setpoint_w": setpoint,
+            "expected_w": expected,
             "measured_w": round(power, 2),
             "peak_w": round(peak, 2),
-            "residual_w": round(power - setpoint, 2),
-            "match": (not tripped) and abs(power - setpoint) <= tolerance,
+            "residual_w": round(power - expected, 2),
+            "match": (not tripped) and abs(power - expected) <= tolerance,
             "tripped": tripped,
             "voltage_v": round(self.report.voltage, 2),
             "frames": len(reports),
@@ -698,6 +742,7 @@ class DL24M:
     ) -> dict:
         """Program the setpoint, optionally verify it and leave the load on."""
         async with self.lock:
+            target_w = max(0.0, min(float(target_w), self.cfg.max_w))
             if not self.state.calibrated:
                 calibrate = await self._calibrate_locked()
             else:
@@ -709,7 +754,7 @@ class DL24M:
 
             do_verify = bool(self.cfg.verify_frames) if verify is None else verify
             if do_verify and self.state.setpoint_w >= self.cfg.min_conducting_w:
-                measurement = await self._verify_locked()
+                measurement = await self._verify_locked(target_w)
                 placed["measurement"] = measurement
                 if (
                     not measurement["match"]
@@ -723,22 +768,27 @@ class DL24M:
                         "raise the setpoint"
                     )
                 elif not measurement["match"] and self.cfg.autorecover:
-                    self.log.warning(
-                        "setpoint check failed (residual %+.1f W) - re-anchoring the cursor",
-                        measurement["residual_w"],
-                    )
-                    recovery = {"aligned": await self._align_locked()}
-                    placed = await self._place_locked(target_w, precision_w)
-                    placed.update(recovery)
-                    if self.state.setpoint_w >= self.cfg.min_conducting_w:
-                        placed["measurement"] = await self._verify_locked()
+                    trimmed = await self._trim_locked(measurement["residual_w"], precision_w)
+                    if trimmed:
+                        placed.update(trimmed=trimmed)
+                        placed["measurement"] = await self._verify_locked(target_w)
                     if not placed["measurement"]["match"]:
-                        self.log.warning("re-anchoring did not help - full calibration")
-                        recovery["calibrated"] = await self._calibrate_locked()
+                        self.log.warning(
+                            "setpoint check failed (residual %+.1f W) - re-anchoring the cursor",
+                            placed["measurement"]["residual_w"],
+                        )
+                        recovery = {"aligned": await self._align_locked()}
                         placed = await self._place_locked(target_w, precision_w)
                         placed.update(recovery)
                         if self.state.setpoint_w >= self.cfg.min_conducting_w:
-                            placed["measurement"] = await self._verify_locked()
+                            placed["measurement"] = await self._verify_locked(target_w)
+                        if not placed["measurement"]["match"]:
+                            self.log.warning("re-anchoring did not help - full calibration")
+                            recovery["calibrated"] = await self._calibrate_locked()
+                            placed = await self._place_locked(target_w, precision_w)
+                            placed.update(recovery)
+                            if self.state.setpoint_w >= self.cfg.min_conducting_w:
+                                placed["measurement"] = await self._verify_locked(target_w)
 
             if run and self.state.setpoint_w >= self.cfg.min_conducting_w:
                 await self._ensure_conducting()
