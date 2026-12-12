@@ -36,6 +36,21 @@ This package keeps the parts that were correct and replaces the rest:
 | commands written to `FFE1` | commands go to `FFE2` (the documented command channel), `FFE1` fallback |
 | state re-derived from scratch | `dl24m_state.json` holds the map + setpoint + address |
 | no agent interface | UDP JSON + optional HTTP, one command set |
+| undocumented behaviour | `docs/PROTOCOL.md`: the measured protocol, the digit map, the switch-off tail, latency |
+
+---
+
+## 1a. Using it as an agent
+
+* `AGENTS.md` — how to drive the load and the rules to follow
+* `.opencode/skills/atorch-dl24-load/SKILL.md` — the same knowledge as an
+  OpenCode skill (also installed in `~/.config/opencode/skills/`, so other
+  sessions discover it)
+* `docs/PROTOCOL.md` — the protocol and what the hardware actually does
+
+```bash
+python -m atorch_dl24 serve --open     # then drive it over HTTP or UDP
+```
 
 ---
 
@@ -308,8 +323,12 @@ atorch_dl24/protocol.py   framing, checksum, report decode, frame assembler
 atorch_dl24/link.py       bleak transport, FFE1/FFE2, report stream, presses
 atorch_dl24/device.py     cursor model, calibration, placement, safety
 atorch_dl24/server.py     UDP + HTTP command surface
+atorch_dl24/web.py        browser dashboard
 atorch_dl24/cli.py        command line, legacy shell
-tests/                    35 tests: protocol vectors + simulated front panel
+docs/PROTOCOL.md          measured protocol + control model (the reference)
+AGENTS.md                 how a coding agent should drive and change this
+.opencode/skills/         the same, as an OpenCode skill
+tests/                    53 tests: protocol vectors + simulated front panel
 ```
 
 ```bash
