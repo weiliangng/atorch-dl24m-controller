@@ -44,8 +44,9 @@ This package keeps the parts that were correct and replaces the rest:
 
 * `AGENTS.md` — how to drive the load and the rules to follow
 * `.opencode/skills/atorch-dl24-load/SKILL.md` — the same knowledge as an
-  OpenCode skill (also installed in `~/.config/opencode/skills/`, so other
-  sessions discover it)
+  OpenCode skill. The copy in `~/.config/opencode/skills/atorch-dl24-load/`
+  is what makes other sessions discover it; re-copy (or symlink) that file
+  after editing this one.
 * `docs/PROTOCOL.md` — the protocol and what the hardware actually does
 
 ```bash
