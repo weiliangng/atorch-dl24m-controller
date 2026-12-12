@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atorch-dl24m"
+version = "1.0.0"
+description = "ATORCH DL24M electronic load control over BLE, with a local UDP/HTTP control surface"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["bleak>=0.22"]
+
+[project.scripts]
+atorch-dl24 = "atorch_dl24.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["atorch_dl24*"]
+
+[tool.setuptools]
+packages = ["atorch_dl24"]

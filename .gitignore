@@ -9,3 +9,7 @@ dl24m_test_results.jsonl
 debug.log
 dl24m_debug.log
 dl24m_sweep.log
+
+# learned device state (cursor map + tracked setpoint)
+dl24m_state.json
+.dl24m-*.tmp
