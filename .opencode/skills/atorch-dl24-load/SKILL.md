@@ -9,6 +9,11 @@ Controller repo: `C:\Users\ngwei\OneDrive\Documents\atorch-dl24m-controller`
 Deep protocol notes: `docs/PROTOCOL.md` in that repo (read it before changing
 control logic).
 
+> This file lives in that repository and is registered with OpenCode from
+> there, so edit it in the repo — there is no installed copy. The repo is the
+> source of truth: `AGENTS.md` for working on the code, `docs/PROTOCOL.md` for
+> protocol and measured behaviour, this file for operating the hardware.
+
 The device is a 200 W / ~20 A constant-power load powered from a bench supply
 (≈24 V). It has **no setpoint register** — the host has to click the front-panel
 buttons and infer the result from measurements. The library does all of that;

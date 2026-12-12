@@ -3,6 +3,13 @@
 Instructions for coding agents working in this repository or driving the
 hardware it controls.
 
+**This repository is the source of truth.** The OpenCode skill in
+`.opencode/skills/atorch-dl24-load/` is registered straight from here (an entry
+in the global `opencode.json`), so there is no second copy to keep in sync.
+`docs/PROTOCOL.md` is authoritative for how the hardware behaves; this file is
+authoritative for how to work here; the skill is a self-contained summary for
+sessions that start outside the repo.
+
 ## What this is
 
 A Python controller for an **ATORCH DL24M** electronic load, over the PC's BLE
